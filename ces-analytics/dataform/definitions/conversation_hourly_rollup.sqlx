@@ -1,0 +1,125 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Incremental hourly dimensional KPI summary table (`conversation_hourly_rollup`).
+ *
+ * Powers fast, exact, uncapped multi-week executive KPIs and hourly/daily volume
+ * trends even when a dashboard query window spans hundreds of thousands of
+ * conversations.
+ */
+config {
+    type: "incremental",
+    name: "conversation_hourly_rollup",
+    uniqueKey: ["hour_bucket", "rollup_key"],
+    bigquery: {
+        partitionBy: "TIMESTAMP_TRUNC(hour_bucket, DAY)",
+        clusterBy: ["agent_platform", "conversation_type", "project_id", "channel"],
+        updatePartitionFilter: "hour_bucket >= target_hour_checkpoint",
+        partitionExpirationDays: 390,
+        requirePartitionFilter: true
+    },
+    description: "Hourly dimensional KPI rollup derived from conversation_metadata for fast executive trends and uncapped metrics.",
+    tags: ["ces-analytics"]
+}
+
+pre_operations {
+    DECLARE run_start_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+    DECLARE backfill_start_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillStartTime || ""}', '') AS TIMESTAMP);
+    DECLARE backfill_end_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillEndTime || ""}', '') AS TIMESTAMP);
+
+    DECLARE existing_max_insert TIMESTAMP DEFAULT ${when(
+        incremental(),
+        `(SELECT MAX(latest_insertion_time) FROM ${self()} WHERE hour_bucket >= TIMESTAMP_SUB(run_start_ts, INTERVAL 14 DAY))`,
+        `CAST(NULL AS TIMESTAMP)`
+    )};
+
+    DECLARE insert_time_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_start_override,
+        TIMESTAMP_SUB(existing_max_insert, INTERVAL 4 HOUR),
+        TIMESTAMP_SUB(run_start_ts, INTERVAL 48 HOUR)
+    );
+    DECLARE insert_time_end_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_end_override,
+        TIMESTAMP('9999-12-31 23:59:59 UTC')
+    );
+    DECLARE target_hour_checkpoint TIMESTAMP DEFAULT COALESCE(
+        TIMESTAMP_TRUNC(backfill_start_override, HOUR),
+        TIMESTAMP_TRUNC(TIMESTAMP_SUB(insert_time_checkpoint, INTERVAL 24 HOUR), HOUR)
+    );
+}
+
+WITH affected_hours AS (
+    SELECT DISTINCT TIMESTAMP_TRUNC(session_start_time, HOUR) AS hour_bucket
+    FROM ${ref("conversation_metadata")}
+    WHERE session_start_time >= target_hour_checkpoint
+      AND session_start_time < insert_time_end_checkpoint
+      AND latest_insertion_time >= insert_time_checkpoint
+      AND latest_insertion_time < insert_time_end_checkpoint
+),
+
+recomputed AS (
+    SELECT
+        TIMESTAMP_TRUNC(m.session_start_time, HOUR) AS hour_bucket,
+        TO_HEX(SHA256(CONCAT(
+            COALESCE(m.agent_platform, ''), '|',
+            COALESCE(m.conversation_type, ''), '|',
+            COALESCE(m.project_id, ''), '|',
+            COALESCE(m.agent_id, ''), '|',
+            COALESCE(m.channel, ''), '|',
+            COALESCE(m.final_sub_agent, ''), '|',
+            COALESCE(m.heuristic_outcome, '')
+        ))) AS rollup_key,
+        m.agent_platform,
+        m.conversation_type,
+        m.project_id,
+        m.agent_id,
+        m.channel,
+        COALESCE(m.final_sub_agent, 'Unknown') AS final_sub_agent,
+        m.heuristic_outcome,
+        COUNT(*) AS total_conversations,
+        SUM(m.session_count) AS total_sessions,
+        COUNTIF(m.is_contained) AS contained_conversations,
+        COUNTIF(m.is_escalated) AS escalated_conversations,
+        COUNTIF(m.is_looping) AS looping_conversations,
+        COUNTIF(m.any_guardrail_triggered) AS guardrail_conversations,
+        COUNTIF(m.has_tool_error) AS tool_error_conversations,
+        SUM(m.total_tool_calls) AS total_tool_calls,
+        SUM(m.failed_tool_calls) AS failed_tool_calls,
+        SUM(COALESCE(m.handle_time_sec, 0.0)) AS handle_time_sum_sec,
+        COUNTIF(m.handle_time_sec IS NOT NULL) AS handle_time_cnt,
+        SUM(COALESCE(m.number_of_turns, 0)) AS turns_sum,
+        SUM(COALESCE(m.avg_perceived_latency_ms, 0.0)) AS perceived_latency_sum_ms,
+        COUNTIF(m.avg_perceived_latency_ms IS NOT NULL) AS perceived_latency_cnt,
+        SUM(COALESCE(m.total_llm_tokens, 0)) AS total_llm_tokens,
+        MAX(m.latest_insertion_time) AS latest_insertion_time
+    FROM ${ref("conversation_metadata")} AS m
+    INNER JOIN affected_hours AS ah
+        ON TIMESTAMP_TRUNC(m.session_start_time, HOUR) = ah.hour_bucket
+    WHERE m.session_start_time >= target_hour_checkpoint
+    GROUP BY
+        hour_bucket,
+        rollup_key,
+        m.agent_platform,
+        m.conversation_type,
+        m.project_id,
+        m.agent_id,
+        m.channel,
+        final_sub_agent,
+        m.heuristic_outcome
+)
+
+SELECT * FROM recomputed

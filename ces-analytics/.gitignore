@@ -1,0 +1,23 @@
+# Terraform local state, provider cache, plans & customer tfvars
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+tfplan
+*.tfplan
+terraform.tfvars
+.build/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Dataform local credentials & dependencies
+dataform/.df-credentials.json
+dataform/node_modules/
+
+# OS metadata
+.DS_Store

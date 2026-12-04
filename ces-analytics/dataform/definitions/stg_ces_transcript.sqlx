@@ -1,0 +1,604 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Customer-agnostic staging view over raw CES/CXAS logs streamed via Pub/Sub
+ * BigQuery Subscription (`rawDataset.rawTable`). Extracts standard turn-level
+ * transcripts, sub-agent transitions, latency SLAs, LLM token usage, RAG
+ * grounding, guardrails, tools, and optional external correlation IDs.
+ */
+config {
+    type: "view",
+    description: "Cleaned, row-level staging view over raw CES/CXAS logs for the unified conversation_transcript pipeline.",
+    tags: ["ces-analytics"],
+    columns: {
+        publish_time: "Pub/Sub BigQuery subscription ingestion timestamp (partition column of raw table).",
+        message_id: "Unique Pub/Sub message ID.",
+        project_id: "GCP project ID where the CES/CXAS application is hosted.",
+        location: "GCP region/location of the CES/CXAS application.",
+        agent_id: "CES/CXAS application ID.",
+        app_version_id: "CES/CXAS application version identifier.",
+        deployment_id: "CES/CXAS deployment identifier.",
+        session_id: "CES/CXAS conversation session identifier.",
+        external_call_id: "Optional external telephony or chat correlation ID (populated by cxas-log-router or session variables).",
+        channel: "Normalized interaction channel ('Voice' or 'Chat').",
+        turn_index: "1-based turn index within the CES/CXAS session.",
+        turn_completed: "TRUE when the conversational turn completed normally.",
+        request_time: "Turn start timestamp extracted from rootSpan.startTime or normalized log timestamp.",
+        turn_end_time: "Turn completion timestamp extracted from rootSpan.endTime or duration.",
+        insertion_time: "Raw log arrival timestamp in BigQuery (publish_time).",
+        user_utterance: "Customer spoken or typed utterance for the turn.",
+        optional_dtmf_digits: "Keypad DTMF digits entered by the user during the turn.",
+        agent_response: "Consolidated agent spoken or text response across non-user chunks.",
+        event: "System or telephony event trigger (e.g., session_start, no-input, hangup).",
+        language_code: "Conversation language code extracted from session variables or labels.",
+        source_node: "Initial CES sub-agent role at the start of the turn.",
+        target_node: "Active CES sub-agent role (or delegated Dialogflow CX flow) at the end of the turn.",
+        target_page: "Delegated Dialogflow CX page display name when DFCX delegation occurred.",
+        dfcx_agent_id: "Delegated Dialogflow CX agent UUID when CES delegated a turn to DFCX.",
+        intent_name: "Matched intent name (from session variables or tool/NLU metadata when present).",
+        match_type: "Turn execution classification (DFCX_DELEGATED, LLM, EVENT, TOOL, CES_TURN).",
+        is_dfcx_delegated: "TRUE when the CES turn invoked a Dialogflow CX childSpan.",
+        dialogflow_span_error: "Error message if Dialogflow CX delegation failed.",
+        perceived_latency_ms: "End-to-end user-perceived turn latency in milliseconds.",
+        time_to_first_audio_ms: "Time to first synthesized audio in milliseconds (Voice).",
+        input_audio_ms: "User speech duration in milliseconds from VAD spans.",
+        output_audio_ms: "Generated agent audio duration in milliseconds from TTS/LLM spans.",
+        tts_voice_model: "TTS voice or model identifier.",
+        is_audio_cache_hit: "TRUE if any TTS span in the turn hit audio cache.",
+        is_barge_in: "TRUE if the user barged in during agent playback.",
+        llm_model: "Primary LLM model invoked during the turn.",
+        llm_input_tokens: "Total LLM input tokens consumed in the turn.",
+        llm_output_tokens: "Total LLM output tokens consumed in the turn.",
+        llm_thought_tokens: "Total LLM reasoning/thought tokens consumed in the turn.",
+        llm_total_tokens: "Total LLM tokens (input + output + thought) consumed in the turn.",
+        llm_time_to_first_chunk_ms: "Minimum time to first LLM chunk in milliseconds.",
+        llm_latency_ms: "Total LLM span execution latency in milliseconds.",
+        rag_latency_ms: "Total RAG/Datastore retrieval span latency in milliseconds.",
+        guardrails: "Structured array of CES Guardrail evaluations in the turn.",
+        any_guardrail_triggered: "TRUE if any safety or policy guardrail triggered during the turn.",
+        tools: "Structured array of CES Tool executions in the turn.",
+        agent_transfers: "Array of CES sub-agent transfers within the turn.",
+        session_parameters: "Merged JSON snapshot of updatedVariables emitted during the turn.",
+        user_utterance_normalized: "Canonical normalized user utterance for clustering and frequency grouping.",
+        agent_response_normalized: "Canonical normalized agent response for clustering and frequency grouping."
+    }
+}
+
+WITH raw_filtered AS (
+    SELECT
+        publish_time,
+        message_id,
+        data,
+        JSON_QUERY(data, '$.jsonPayload.diagnosticInfo') AS diag,
+        JSON_QUERY(data, '$.jsonPayload.diagnosticInfo.rootSpan') AS root_span,
+        JSON_QUERY_ARRAY(data, '$.jsonPayload.diagnosticInfo.messages') AS messages,
+        JSON_QUERY_ARRAY(data, '$.jsonPayload.diagnosticInfo.rootSpan.childSpans') AS child_spans
+    FROM
+        `${dataform.projectConfig.defaultDatabase}.${dataform.projectConfig.vars.rawDataset || "ces_exports"}.${dataform.projectConfig.vars.rawTable || "cxas_logs"}`
+    WHERE
+        publish_time >= TIMESTAMP_SUB(
+            COALESCE(
+                SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillStartTime || ""}', '') AS TIMESTAMP),
+                TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+            ),
+            INTERVAL 6 HOUR
+        )
+        AND JSON_VALUE(data, '$.jsonPayload.turnIndex') IS NOT NULL
+        AND JSON_QUERY(data, '$.jsonPayload.diagnosticInfo') IS NOT NULL
+),
+
+flattened AS (
+    SELECT
+        r.*,
+        ARRAY(
+            SELECT span_elem
+            FROM UNNEST(r.child_spans) AS parent_span WITH OFFSET AS parent_offset,
+            UNNEST(
+                ARRAY_CONCAT(
+                    [parent_span],
+                    COALESCE(JSON_QUERY_ARRAY(parent_span, '$.childSpans'), [])
+                )
+            ) AS span_elem WITH OFFSET AS child_offset
+            ORDER BY parent_offset ASC, child_offset ASC
+        ) AS all_spans,
+        ARRAY(
+            SELECT AS STRUCT
+                msg_offset,
+                chunk_offset,
+                NULLIF(TRIM(JSON_VALUE(msg, '$.role')), '') AS role,
+                chunk
+            FROM UNNEST(r.messages) AS msg WITH OFFSET AS msg_offset,
+            UNNEST(JSON_QUERY_ARRAY(msg, '$.chunks')) AS chunk WITH OFFSET AS chunk_offset
+            ORDER BY msg_offset, chunk_offset
+        ) AS all_chunks
+    FROM
+        raw_filtered AS r
+),
+
+extracted AS (
+    SELECT
+        f.publish_time,
+        f.message_id,
+        COALESCE(
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.resource.labels.project_id')), ''),
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.resource_container')), ''),
+            REGEXP_EXTRACT(JSON_VALUE(f.data, '$.logName'), r'projects/([^/]+)/')
+        ) AS project_id,
+        COALESCE(
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.location_id')), ''),
+            REGEXP_EXTRACT(JSON_VALUE(f.data, '$.logName'), r'locations/([^/]+)/'),
+            'global'
+        ) AS location,
+        COALESCE(
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.app_id')), ''),
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.agent_id')), ''),
+            'default-agent'
+        ) AS agent_id,
+        COALESCE(
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.app_version_id')), ''),
+            NULLIF(TRIM(JSON_VALUE(f.root_span, '$.attributes."version id"')), '')
+        ) AS app_version_id,
+        COALESCE(
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.deployment_id')), ''),
+            NULLIF(TRIM(JSON_VALUE(f.root_span, '$.attributes."deployment id"')), '')
+        ) AS deployment_id,
+        NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.session_id')), '') AS session_id,
+
+        -- CUSTOMIZE: Add customer-specific session variable paths for external call/ticket correlation IDs here.
+        COALESCE(
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.external_call_id')), ''),
+            (
+                SELECT COALESCE(
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.external_call_id')), ''),
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.contextId')), ''),
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.ContextID')), ''),
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.callId')), ''),
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.conversationId')), '')
+                )
+                FROM UNNEST(f.all_chunks) AS c
+                WHERE JSON_QUERY(c.chunk, '$.updatedVariables') IS NOT NULL
+                  AND COALESCE(
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.external_call_id')), ''),
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.contextId')), ''),
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.ContextID')), ''),
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.callId')), ''),
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.conversationId')), '')
+                  ) IS NOT NULL
+                ORDER BY c.msg_offset DESC, c.chunk_offset DESC
+                LIMIT 1
+            )
+        ) AS external_call_id,
+
+        -- Generic channel detection: prefers explicit channel variable, then TTS/VAD audio spans, then logName hints.
+        CASE
+            WHEN EXISTS (SELECT 1 FROM UNNEST(f.all_spans) AS s WHERE JSON_VALUE(s, '$.name') IN ('TTS', 'VAD', 'ASR'))
+                THEN 'Voice'
+            WHEN REGEXP_CONTAINS(LOWER(COALESCE(JSON_VALUE(f.data, '$.logName'), '')), r'chat')
+                THEN 'Chat'
+            WHEN EXISTS (
+                SELECT 1
+                FROM UNNEST(f.all_chunks) AS c
+                WHERE LOWER(COALESCE(JSON_VALUE(c.chunk, '$.updatedVariables.channel'), '')) IN ('chat', 'web', 'sms', 'messaging')
+            )
+                THEN 'Chat'
+            WHEN EXISTS (
+                SELECT 1
+                FROM UNNEST(f.all_chunks) AS c
+                WHERE LOWER(COALESCE(JSON_VALUE(c.chunk, '$.updatedVariables.channel'), '')) IN ('voice', 'telephony', 'phone', 'ivr')
+            )
+                THEN 'Voice'
+            ELSE 'Chat'
+        END AS channel,
+
+        SAFE_CAST(JSON_VALUE(f.data, '$.jsonPayload.turnIndex') AS INT64) AS turn_index,
+        IF(JSON_VALUE(f.data, '$.jsonPayload.turnCompleted') = 'true', TRUE, FALSE) AS turn_completed,
+        COALESCE(
+            SAFE.PARSE_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', JSON_VALUE(f.root_span, '$.startTime')),
+            SAFE.PARSE_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', JSON_VALUE(f.data, '$.timestamp')),
+            f.publish_time
+        ) AS request_time,
+        COALESCE(
+            SAFE.PARSE_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', JSON_VALUE(f.root_span, '$.endTime')),
+            TIMESTAMP_ADD(
+                COALESCE(
+                    SAFE.PARSE_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', JSON_VALUE(f.root_span, '$.startTime')),
+                    SAFE.PARSE_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', JSON_VALUE(f.data, '$.timestamp')),
+                    f.publish_time
+                ),
+                INTERVAL COALESCE(
+                    SAFE_CAST(JSON_VALUE(f.root_span, '$.attributes."perceived latency (ms)"') AS INT64),
+                    CAST(ROUND(SAFE_CAST(RTRIM(JSON_VALUE(f.root_span, '$.duration'), 's') AS FLOAT64) * 1000) AS INT64),
+                    0
+                ) MILLISECOND
+            )
+        ) AS turn_end_time,
+        f.publish_time AS insertion_time,
+
+        -- User utterance (spoken transcript or text excluding <event>/<context> tags)
+        (
+            SELECT NULLIF(TRIM(STRING_AGG(utterance_part, ' ' ORDER BY c.msg_offset, c.chunk_offset)), '')
+            FROM (
+                SELECT
+                    c.msg_offset,
+                    c.chunk_offset,
+                    COALESCE(
+                        NULLIF(TRIM(JSON_VALUE(c.chunk, '$.transcript')), ''),
+                        CASE
+                            WHEN JSON_VALUE(c.chunk, '$.text') IS NOT NULL
+                             AND NOT REGEXP_CONTAINS(TRIM(JSON_VALUE(c.chunk, '$.text')), r'^<(event|context)>')
+                            THEN NULLIF(TRIM(JSON_VALUE(c.chunk, '$.text')), '')
+                        END
+                    ) AS utterance_part
+                FROM UNNEST(f.all_chunks) AS c
+                WHERE c.role = 'user'
+            ) AS c
+            WHERE utterance_part IS NOT NULL
+        ) AS user_utterance,
+
+        -- Optional DTMF digits
+        (
+            SELECT NULLIF(TRIM(REGEXP_EXTRACT(JSON_VALUE(c.chunk, '$.text'), r'^<context>user pressed (.*) on keypad\.</context>$')), '')
+            FROM UNNEST(f.all_chunks) AS c
+            WHERE c.role = 'user'
+              AND REGEXP_CONTAINS(JSON_VALUE(c.chunk, '$.text'), r'^<context>user pressed .* on keypad\.</context>$')
+            ORDER BY c.msg_offset DESC, c.chunk_offset DESC
+            LIMIT 1
+        ) AS optional_dtmf_digits,
+
+        -- Consolidated Agent response across non-user chunks
+        (
+            SELECT NULLIF(TRIM(STRING_AGG(
+                COALESCE(
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.transcript')), ''),
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.text')), '')
+                ),
+                ' ' ORDER BY c.msg_offset, c.chunk_offset
+            )), '')
+            FROM UNNEST(f.all_chunks) AS c
+            WHERE c.role != 'user'
+              AND COALESCE(
+                  NULLIF(TRIM(JSON_VALUE(c.chunk, '$.transcript')), ''),
+                  NULLIF(TRIM(JSON_VALUE(c.chunk, '$.text')), '')
+              ) IS NOT NULL
+        ) AS agent_response,
+
+        -- Event trigger (<event>...</event> or no user activity context)
+        (
+            SELECT
+                CASE
+                    WHEN REGEXP_CONTAINS(JSON_VALUE(c.chunk, '$.text'), r'^<event>.*</event>$')
+                        THEN NULLIF(TRIM(REGEXP_EXTRACT(JSON_VALUE(c.chunk, '$.text'), r'^<event>(.*)</event>$')), '')
+                    WHEN REGEXP_CONTAINS(JSON_VALUE(c.chunk, '$.text'), r'^<context>no user activity detected.*</context>$')
+                        THEN 'no-input'
+                END
+            FROM UNNEST(f.all_chunks) AS c
+            WHERE c.role = 'user'
+              AND (
+                  REGEXP_CONTAINS(JSON_VALUE(c.chunk, '$.text'), r'^<event>.*</event>$')
+                  OR REGEXP_CONTAINS(JSON_VALUE(c.chunk, '$.text'), r'^<context>no user activity detected.*</context>$')
+              )
+            ORDER BY c.msg_offset, c.chunk_offset
+            LIMIT 1
+        ) AS event,
+
+        -- Language code
+        COALESCE(
+            (
+                SELECT COALESCE(
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.session_language')), ''),
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.language')), ''),
+                    NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.language_code')), '')
+                )
+                FROM UNNEST(f.all_chunks) AS c
+                WHERE JSON_QUERY(c.chunk, '$.updatedVariables') IS NOT NULL
+                  AND COALESCE(
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.session_language')), ''),
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.language')), ''),
+                      NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.language_code')), '')
+                  ) IS NOT NULL
+                ORDER BY c.msg_offset DESC, c.chunk_offset DESC
+                LIMIT 1
+            ),
+            NULLIF(TRIM(JSON_VALUE(f.data, '$.labels.language_code')), ''),
+            'en-US'
+        ) AS language_code,
+
+        -- First and last active CES sub-agent roles in the turn
+        (
+            SELECT c.role
+            FROM UNNEST(f.all_chunks) AS c
+            WHERE c.role != 'user'
+            ORDER BY c.msg_offset ASC, c.chunk_offset ASC
+            LIMIT 1
+        ) AS source_node,
+        (
+            SELECT c.role
+            FROM UNNEST(f.all_chunks) AS c
+            WHERE c.role != 'user'
+            ORDER BY c.msg_offset DESC, c.chunk_offset DESC
+            LIMIT 1
+        ) AS ces_target_node,
+
+        -- Dialogflow CX delegation childSpan (if present)
+        (
+            SELECT AS STRUCT
+                COALESCE(
+                    NULLIF(TRIM(ARRAY_REVERSE(SPLIT(JSON_VALUE(s, '$.attributes."current flow"."resource name"'), '/'))[SAFE_OFFSET(2)]), ''),
+                    NULLIF(TRIM(ARRAY_REVERSE(SPLIT(JSON_VALUE(s, '$.attributes."current page"."resource name"'), '/'))[SAFE_OFFSET(4)]), '')
+                ) AS dfcx_agent_id,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes."current flow".name')), '') AS flow_display_name,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes."current page".name')), '') AS page_display_name,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.error')), '') AS error_message
+            FROM UNNEST(f.all_spans) AS s WITH OFFSET AS span_offset
+            WHERE JSON_VALUE(s, '$.name') = 'Dialogflow'
+            ORDER BY IF(JSON_QUERY(s, '$.attributes."current flow"') IS NOT NULL, 0, 1), span_offset DESC
+            LIMIT 1
+        ) AS df_span,
+
+        EXISTS(
+            SELECT 1
+            FROM UNNEST(f.all_spans) AS s
+            WHERE JSON_VALUE(s, '$.name') = 'Dialogflow'
+        ) AS is_dfcx_delegated,
+
+        -- Generic intent extraction from standard session variable conventions
+        -- CUSTOMIZE: Add your agent's custom intent variable key here if needed.
+        (
+            SELECT COALESCE(
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.intent')), ''),
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.head_intent')), ''),
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.topic')), ''),
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.DialogFlowIntent')), '')
+            )
+            FROM UNNEST(f.all_chunks) AS c
+            WHERE COALESCE(
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.intent')), ''),
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.head_intent')), ''),
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.topic')), ''),
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.updatedVariables.DialogFlowIntent')), '')
+            ) IS NOT NULL
+            ORDER BY c.msg_offset DESC, c.chunk_offset DESC
+            LIMIT 1
+        ) AS intent_name,
+
+        -- Latency & Voice Audio SLA Metrics
+        COALESCE(
+            SAFE_CAST(JSON_VALUE(f.root_span, '$.attributes."perceived latency (ms)"') AS INT64),
+            CAST(ROUND(SAFE_CAST(RTRIM(JSON_VALUE(f.root_span, '$.duration'), 's') AS FLOAT64) * 1000) AS INT64)
+        ) AS perceived_latency_ms,
+        (
+            SELECT MIN(SAFE_CAST(JSON_VALUE(s, '$.attributes."time to first audio (ms)"') AS INT64))
+            FROM UNNEST(f.all_spans) AS s
+            WHERE JSON_VALUE(s, '$.name') IN ('TTS', 'LLM')
+              AND JSON_VALUE(s, '$.attributes."time to first audio (ms)"') IS NOT NULL
+        ) AS time_to_first_audio_ms,
+        (
+            SELECT SUM(
+                GREATEST(
+                    0,
+                    COALESCE(SAFE_CAST(JSON_VALUE(s, '$.attributes."end of speech offset (ms)"') AS INT64), 0)
+                    - COALESCE(SAFE_CAST(JSON_VALUE(s, '$.attributes."start of speech offset (ms)"') AS INT64), 0)
+                )
+            )
+            FROM UNNEST(f.all_spans) AS s
+            WHERE JSON_VALUE(s, '$.name') = 'VAD'
+              AND JSON_VALUE(s, '$.attributes."end of speech offset (ms)"') IS NOT NULL
+        ) AS input_audio_ms,
+        (
+            SELECT SUM(SAFE_CAST(JSON_VALUE(s, '$.attributes."audio duration (ms)"') AS INT64))
+            FROM UNNEST(f.all_spans) AS s
+            WHERE JSON_VALUE(s, '$.name') IN ('TTS', 'LLM')
+              AND JSON_VALUE(s, '$.attributes."audio duration (ms)"') IS NOT NULL
+        ) AS output_audio_ms,
+        (
+            SELECT COALESCE(
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.voice')), ''),
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.model')), '')
+            )
+            FROM UNNEST(f.all_spans) AS s WITH OFFSET AS span_offset
+            WHERE JSON_VALUE(s, '$.name') = 'TTS'
+              AND COALESCE(
+                  NULLIF(TRIM(JSON_VALUE(s, '$.attributes.voice')), ''),
+                  NULLIF(TRIM(JSON_VALUE(s, '$.attributes.model')), '')
+              ) IS NOT NULL
+            ORDER BY span_offset ASC
+            LIMIT 1
+        ) AS tts_voice_model,
+        (
+            SELECT LOGICAL_OR(IF(JSON_VALUE(s, '$.attributes."cache hit"') = 'true', TRUE, FALSE))
+            FROM UNNEST(f.all_spans) AS s
+            WHERE JSON_VALUE(s, '$.name') = 'TTS'
+        ) AS is_audio_cache_hit,
+        (
+            SELECT LOGICAL_OR(IF(JSON_VALUE(s, '$.attributes."barge-in"') = 'true', TRUE, FALSE))
+            FROM UNNEST(f.all_spans) AS s
+            WHERE JSON_VALUE(s, '$.name') = 'VAD'
+        ) AS is_barge_in,
+
+        -- LLM Metrics
+        (
+            SELECT AS STRUCT
+                ARRAY_AGG(NULLIF(TRIM(JSON_VALUE(s, '$.attributes.model')), '') IGNORE NULLS LIMIT 1)[SAFE_OFFSET(0)] AS llm_model,
+                SUM(SAFE_CAST(JSON_VALUE(s, '$.attributes."input token count"') AS INT64)) AS llm_input_tokens,
+                SUM(SAFE_CAST(JSON_VALUE(s, '$.attributes."output token count"') AS INT64)) AS llm_output_tokens,
+                SUM(SAFE_CAST(JSON_VALUE(s, '$.attributes."thought token count"') AS INT64)) AS llm_thought_tokens,
+                MIN(SAFE_CAST(JSON_VALUE(s, '$.attributes."time to first chunk (ms)"') AS INT64)) AS llm_time_to_first_chunk_ms,
+                SUM(CAST(ROUND(SAFE_CAST(RTRIM(JSON_VALUE(s, '$.duration'), 's') AS FLOAT64) * 1000) AS INT64)) AS llm_latency_ms
+            FROM UNNEST(f.all_spans) AS s
+            WHERE JSON_VALUE(s, '$.name') = 'LLM'
+        ) AS llm_stats,
+
+        -- RAG / Datastore retrieval latency
+        (
+            SELECT SUM(CAST(ROUND(SAFE_CAST(RTRIM(JSON_VALUE(s, '$.duration'), 's') AS FLOAT64) * 1000) AS INT64))
+            FROM UNNEST(f.all_spans) AS s
+            WHERE LOWER(COALESCE(JSON_VALUE(s, '$.name'), '')) IN ('datastore', 'rag', 'search', 'retrieval')
+               OR LOWER(COALESCE(JSON_VALUE(s, '$.attributes.type'), '')) LIKE '%datastore%'
+        ) AS rag_latency_ms,
+
+        -- Guardrails Array
+        ARRAY(
+            SELECT AS STRUCT
+                ROW_NUMBER() OVER (ORDER BY span_offset) AS step,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.name')), '') AS name,
+                COALESCE(
+                    NULLIF(TRIM(JSON_VALUE(s, '$.attributes.type')), ''),
+                    NULLIF(TRIM(JSON_VALUE(s, '$.attributes.match_type')), '')
+                ) AS guardrail_type,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.stage')), '') AS stage,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.agent')), '') AS agent,
+                IF(JSON_VALUE(s, '$.attributes.triggered') = 'true', TRUE, FALSE) AS triggered,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.reason')), '') AS reason
+            FROM UNNEST(f.all_spans) AS s WITH OFFSET AS span_offset
+            WHERE JSON_VALUE(s, '$.name') = 'Guardrail'
+            ORDER BY span_offset
+        ) AS guardrails,
+
+        -- Unified Tools Array
+        ARRAY(
+            SELECT AS STRUCT
+                ROW_NUMBER() OVER (ORDER BY span_offset) AS step,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes."tool call id"')), '') AS tool_call_id,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.name')), '') AS tool_name,
+                COALESCE(NULLIF(TRIM(JSON_VALUE(s, '$.attributes.type')), ''), 'TOOL') AS tool_type,
+                NULLIF(TRIM(JSON_VALUE(s, '$.attributes.agent')), '') AS agent,
+                CAST(ROUND(SAFE_CAST(RTRIM(JSON_VALUE(s, '$.duration'), 's') AS FLOAT64) * 1000) AS INT64) AS latency_ms,
+                CASE
+                    WHEN JSON_VALUE(s, '$.attributes.error') IS NOT NULL
+                      OR JSON_VALUE(s, '$.attributes.response.error') IS NOT NULL
+                      OR LOWER(COALESCE(JSON_VALUE(s, '$.attributes.response.status'), '')) = 'error'
+                    THEN 'ERROR'
+                    ELSE 'OK'
+                END AS status,
+                COALESCE(
+                    NULLIF(TRIM(JSON_VALUE(s, '$.attributes.error')), ''),
+                    NULLIF(TRIM(JSON_VALUE(s, '$.attributes.response.error')), '')
+                ) AS error_message
+            FROM UNNEST(f.all_spans) AS s WITH OFFSET AS span_offset
+            WHERE JSON_VALUE(s, '$.name') IN ('Tool', 'Fake Tool')
+            ORDER BY span_offset
+        ) AS tools,
+
+        -- Sub-Agent Transfers
+        ARRAY(
+            SELECT AS STRUCT
+                ROW_NUMBER() OVER (ORDER BY c.msg_offset, c.chunk_offset) AS step,
+                c.role AS source_agent,
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.agentTransfer.displayName')), '') AS target_agent_display_name,
+                NULLIF(TRIM(JSON_VALUE(c.chunk, '$.agentTransfer.targetAgent')), '') AS target_agent_resource
+            FROM UNNEST(f.all_chunks) AS c
+            WHERE JSON_QUERY(c.chunk, '$.agentTransfer') IS NOT NULL
+            ORDER BY c.msg_offset, c.chunk_offset
+        ) AS agent_transfers,
+
+        -- Merged session_parameters JSON snapshot across updatedVariables chunks
+        COALESCE(
+            SAFE.PARSE_JSON(
+                CONCAT(
+                    '{',
+                    NULLIF(
+                        (
+                            SELECT STRING_AGG(
+                                REGEXP_REPLACE(TO_JSON_STRING(uv), r'^\{|\}$', ''),
+                                ','
+                                ORDER BY c.msg_offset DESC, c.chunk_offset DESC
+                            )
+                            FROM UNNEST(f.all_chunks) AS c,
+                            UNNEST([JSON_QUERY(c.chunk, '$.updatedVariables')]) AS uv
+                            WHERE uv IS NOT NULL
+                              AND TO_JSON_STRING(uv) NOT IN ('{}', 'null', '')
+                        ),
+                        ''
+                    ),
+                    '}'
+                )
+            ),
+            JSON_OBJECT()
+        ) AS session_parameters
+    FROM
+        flattened AS f
+)
+
+SELECT
+    publish_time,
+    message_id,
+    project_id,
+    location,
+    agent_id,
+    app_version_id,
+    deployment_id,
+    session_id,
+    external_call_id,
+    channel,
+    turn_index,
+    turn_completed,
+    request_time,
+    turn_end_time,
+    insertion_time,
+    user_utterance,
+    optional_dtmf_digits,
+    agent_response,
+    event,
+    language_code,
+    source_node,
+    COALESCE(df_span.flow_display_name, ces_target_node) AS target_node,
+    df_span.page_display_name AS target_page,
+    df_span.dfcx_agent_id AS dfcx_agent_id,
+    intent_name,
+    CASE
+        WHEN is_dfcx_delegated THEN 'DFCX_DELEGATED'
+        WHEN llm_stats.llm_model IS NOT NULL THEN 'LLM'
+        WHEN event IS NOT NULL THEN 'EVENT'
+        WHEN ARRAY_LENGTH(tools) > 0 THEN 'TOOL'
+        ELSE 'CES_TURN'
+    END AS match_type,
+    is_dfcx_delegated,
+    df_span.error_message AS dialogflow_span_error,
+    perceived_latency_ms,
+    time_to_first_audio_ms,
+    input_audio_ms,
+    output_audio_ms,
+    tts_voice_model,
+    COALESCE(is_audio_cache_hit, FALSE) AS is_audio_cache_hit,
+    COALESCE(is_barge_in, FALSE) AS is_barge_in,
+    llm_stats.llm_model AS llm_model,
+    llm_stats.llm_input_tokens AS llm_input_tokens,
+    llm_stats.llm_output_tokens AS llm_output_tokens,
+    llm_stats.llm_thought_tokens AS llm_thought_tokens,
+    CASE
+        WHEN llm_stats.llm_input_tokens IS NOT NULL
+          OR llm_stats.llm_output_tokens IS NOT NULL
+          OR llm_stats.llm_thought_tokens IS NOT NULL
+        THEN COALESCE(llm_stats.llm_input_tokens, 0)
+           + COALESCE(llm_stats.llm_output_tokens, 0)
+           + COALESCE(llm_stats.llm_thought_tokens, 0)
+    END AS llm_total_tokens,
+    llm_stats.llm_time_to_first_chunk_ms AS llm_time_to_first_chunk_ms,
+    llm_stats.llm_latency_ms AS llm_latency_ms,
+    rag_latency_ms,
+    guardrails,
+    EXISTS(SELECT 1 FROM UNNEST(guardrails) AS g WHERE g.triggered = TRUE) AS any_guardrail_triggered,
+    tools,
+    agent_transfers,
+    session_parameters,
+    ${utterance_normalizer.normalizeUtterance("user_utterance")} AS user_utterance_normalized,
+    ${utterance_normalizer.normalizeUtterance("agent_response")} AS agent_response_normalized
+FROM
+    extracted
+WHERE
+    session_id IS NOT NULL
+    AND turn_index IS NOT NULL

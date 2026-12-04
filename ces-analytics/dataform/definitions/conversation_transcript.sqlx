@@ -1,0 +1,303 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Unified turn-level incremental transcript table (`1 row per (session_id, position)`).
+ *
+ * Combines Pure CES/CXAS turns, CES turns delegated to Dialogflow CX (`CES+DFCX`),
+ * and (when `enableDfcxHybrid = "true"`) pure Dialogflow CX turns into a single
+ * hourly-partitioned, clustered table keyed on `(session_id, position)` with
+ * unified `conversation_id = COALESCE(external_call_id, session_id)`.
+ */
+config {
+    type: "incremental",
+    name: "conversation_transcript",
+    uniqueKey: ["session_id", "position"],
+    bigquery: {
+        partitionBy: "TIMESTAMP_TRUNC(session_start_time, HOUR)",
+        clusterBy: ["agent_platform", "project_id", "conversation_id", "session_id"],
+        updatePartitionFilter: "session_start_time >= target_partition_checkpoint",
+        partitionExpirationDays: 390,
+        requirePartitionFilter: true
+    },
+    description: "Unified turn-level conversation transcript across CES/CXAS and optional Dialogflow CX hybrid sessions.",
+    tags: ["ces-analytics"]
+}
+
+pre_operations {
+    DECLARE run_start_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+    DECLARE backfill_start_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillStartTime || ""}', '') AS TIMESTAMP);
+    DECLARE backfill_end_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillEndTime || ""}', '') AS TIMESTAMP);
+
+    DECLARE insert_time_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_start_override,
+        ${when(
+            incremental(),
+            `COALESCE(
+                (SELECT TIMESTAMP_SUB(MAX(insertion_time), INTERVAL 2 HOUR) FROM ${self()} WHERE session_start_time >= TIMESTAMP_SUB(run_start_ts, INTERVAL 14 DAY)),
+                TIMESTAMP_SUB(run_start_ts, INTERVAL 48 HOUR)
+            )`,
+            `TIMESTAMP_SUB(run_start_ts, INTERVAL 72 HOUR)`
+        )}
+    );
+    DECLARE insert_time_end_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_end_override,
+        TIMESTAMP('9999-12-31 23:59:59 UTC')
+    );
+    DECLARE history_scan_start_checkpoint TIMESTAMP DEFAULT TIMESTAMP_SUB(insert_time_checkpoint, INTERVAL 6 HOUR);
+    DECLARE target_partition_checkpoint TIMESTAMP DEFAULT history_scan_start_checkpoint;
+
+    CREATE OR REPLACE TEMP TABLE _affected_sessions AS
+    SELECT DISTINCT session_id
+    FROM ${ref("stg_ces_transcript")}
+    WHERE publish_time >= insert_time_checkpoint
+      AND publish_time < insert_time_end_checkpoint
+    UNION DISTINCT
+    SELECT DISTINCT session_id
+    FROM ${ref("stg_dfcx_transcript")}
+    WHERE request_time >= history_scan_start_checkpoint
+      AND insertion_time >= insert_time_checkpoint
+      AND insertion_time < insert_time_end_checkpoint;
+
+    CREATE OR REPLACE TEMP TABLE _ces_deduped AS
+    SELECT c.*
+    FROM ${ref("stg_ces_transcript")} AS c
+    INNER JOIN _affected_sessions AS a
+        ON c.session_id = a.session_id
+    WHERE c.publish_time >= history_scan_start_checkpoint
+      AND c.publish_time < TIMESTAMP_ADD(LEAST(insert_time_end_checkpoint, run_start_ts), INTERVAL 6 HOUR)
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY c.session_id, c.turn_index
+        ORDER BY IF(c.turn_completed, 1, 0) DESC, c.publish_time DESC
+    ) = 1;
+
+    CREATE OR REPLACE TEMP TABLE _dfcx_deduped AS
+    SELECT d.*
+    FROM ${ref("stg_dfcx_transcript")} AS d
+    INNER JOIN _affected_sessions AS a
+        ON d.session_id = a.session_id
+    WHERE d.request_time >= history_scan_start_checkpoint
+      AND d.request_time < TIMESTAMP_ADD(LEAST(insert_time_end_checkpoint, run_start_ts), INTERVAL 6 HOUR)
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY d.project_id, d.location, d.agent_id, d.session_id, d.turn_position
+        ORDER BY d.request_time DESC, d.insertion_time DESC
+    ) = 1;
+
+    SET target_partition_checkpoint = COALESCE(
+        NULLIF(
+            LEAST(
+                COALESCE((SELECT MIN(request_time) FROM _ces_deduped), TIMESTAMP('9999-12-31 23:59:59 UTC')),
+                COALESCE((SELECT MIN(request_time) FROM _dfcx_deduped), TIMESTAMP('9999-12-31 23:59:59 UTC'))
+            ),
+            TIMESTAMP('9999-12-31 23:59:59 UTC')
+        ),
+        history_scan_start_checkpoint
+    );
+}
+
+WITH ces_sessions AS (
+    SELECT DISTINCT session_id FROM _ces_deduped
+),
+
+ces_turns AS (
+    SELECT
+        IF(c.is_dfcx_delegated, 'CES+DFCX', 'CES') AS agent_platform,
+        c.project_id,
+        c.location,
+        c.agent_id,
+        c.dfcx_agent_id,
+        c.app_version_id,
+        c.deployment_id,
+        c.session_id,
+        c.external_call_id,
+        COALESCE(c.external_call_id, c.session_id) AS conversation_id,
+        c.channel,
+        c.turn_index AS position,
+        c.message_id AS response_id,
+        c.request_time,
+        c.turn_end_time,
+        c.insertion_time,
+        c.turn_completed,
+        c.user_utterance,
+        c.optional_dtmf_digits,
+        c.agent_response,
+        c.event,
+        c.language_code,
+        c.source_node,
+        c.target_node,
+        c.target_page,
+        c.intent_name,
+        CAST(NULL AS FLOAT64) AS intent_confidence_score,
+        c.match_type,
+        c.is_dfcx_delegated,
+        c.dialogflow_span_error,
+        c.perceived_latency_ms,
+        c.time_to_first_audio_ms,
+        c.input_audio_ms,
+        c.output_audio_ms,
+        c.tts_voice_model,
+        c.is_audio_cache_hit,
+        c.is_barge_in,
+        c.llm_model,
+        c.llm_input_tokens,
+        c.llm_output_tokens,
+        c.llm_thought_tokens,
+        c.llm_total_tokens,
+        c.llm_time_to_first_chunk_ms,
+        c.llm_latency_ms,
+        c.rag_latency_ms,
+        c.guardrails,
+        c.any_guardrail_triggered,
+        c.tools,
+        c.agent_transfers,
+        c.session_parameters,
+        c.user_utterance_normalized,
+        c.agent_response_normalized
+    FROM _ces_deduped AS c
+),
+
+pure_dfcx_turns AS (
+    SELECT
+        'DFCX' AS agent_platform,
+        d.project_id,
+        d.location,
+        d.agent_id,
+        d.agent_id AS dfcx_agent_id,
+        CAST(NULL AS STRING) AS app_version_id,
+        CAST(NULL AS STRING) AS deployment_id,
+        d.session_id,
+        d.external_call_id,
+        COALESCE(d.external_call_id, d.session_id) AS conversation_id,
+        d.channel,
+        d.turn_position AS position,
+        d.response_id,
+        d.request_time,
+        d.request_time AS turn_end_time,
+        d.insertion_time,
+        TRUE AS turn_completed,
+        d.user_utterance,
+        d.optional_dtmf_digits,
+        d.agent_response,
+        d.event,
+        d.language_code,
+        d.target_node AS source_node,
+        d.target_node,
+        d.target_page,
+        d.intent_name,
+        d.intent_confidence_score,
+        d.match_type,
+        FALSE AS is_dfcx_delegated,
+        CAST(NULL AS STRING) AS dialogflow_span_error,
+        CAST(NULL AS INT64) AS perceived_latency_ms,
+        CAST(NULL AS INT64) AS time_to_first_audio_ms,
+        CAST(NULL AS INT64) AS input_audio_ms,
+        CAST(NULL AS INT64) AS output_audio_ms,
+        CAST(NULL AS STRING) AS tts_voice_model,
+        FALSE AS is_audio_cache_hit,
+        FALSE AS is_barge_in,
+        CAST(NULL AS STRING) AS llm_model,
+        CAST(NULL AS INT64) AS llm_input_tokens,
+        CAST(NULL AS INT64) AS llm_output_tokens,
+        CAST(NULL AS INT64) AS llm_thought_tokens,
+        CAST(NULL AS INT64) AS llm_total_tokens,
+        CAST(NULL AS INT64) AS llm_time_to_first_chunk_ms,
+        CAST(NULL AS INT64) AS llm_latency_ms,
+        CAST(NULL AS INT64) AS rag_latency_ms,
+        ARRAY<STRUCT<step INT64, name STRING, guardrail_type STRING, stage STRING, agent STRING, triggered BOOL, reason STRING>>[] AS guardrails,
+        FALSE AS any_guardrail_triggered,
+        d.tools,
+        ARRAY<STRUCT<step INT64, source_agent STRING, target_agent_display_name STRING, target_agent_resource STRING>>[] AS agent_transfers,
+        d.session_parameters,
+        d.user_utterance_normalized,
+        d.agent_response_normalized
+    FROM _dfcx_deduped AS d
+    WHERE NOT EXISTS (
+        SELECT 1 FROM ces_sessions AS cs WHERE cs.session_id = d.session_id
+    )
+),
+
+combined AS (
+    SELECT * FROM ces_turns
+    UNION ALL
+    SELECT * FROM pure_dfcx_turns
+),
+
+session_bounds AS (
+    SELECT
+        session_id,
+        MIN(request_time) AS session_start_time,
+        ARRAY_AGG(external_call_id IGNORE NULLS ORDER BY position ASC LIMIT 1)[SAFE_OFFSET(0)] AS session_external_call_id
+    FROM combined
+    GROUP BY session_id
+)
+
+SELECT
+    c.agent_platform,
+    c.project_id,
+    c.location,
+    c.agent_id,
+    c.dfcx_agent_id,
+    c.app_version_id,
+    c.deployment_id,
+    c.session_id,
+    COALESCE(c.external_call_id, sb.session_external_call_id) AS external_call_id,
+    COALESCE(c.external_call_id, sb.session_external_call_id, c.session_id) AS conversation_id,
+    c.channel,
+    sb.session_start_time,
+    c.request_time,
+    c.turn_end_time,
+    c.insertion_time,
+    c.response_id,
+    c.position,
+    c.turn_completed,
+    c.user_utterance,
+    c.optional_dtmf_digits,
+    c.agent_response,
+    c.event,
+    c.language_code,
+    c.source_node,
+    c.target_node,
+    c.target_page,
+    c.intent_name,
+    c.intent_confidence_score,
+    c.match_type,
+    c.is_dfcx_delegated,
+    c.dialogflow_span_error,
+    c.perceived_latency_ms,
+    c.time_to_first_audio_ms,
+    c.input_audio_ms,
+    c.output_audio_ms,
+    c.tts_voice_model,
+    c.is_audio_cache_hit,
+    c.is_barge_in,
+    c.llm_model,
+    c.llm_input_tokens,
+    c.llm_output_tokens,
+    c.llm_thought_tokens,
+    c.llm_total_tokens,
+    c.llm_time_to_first_chunk_ms,
+    c.llm_latency_ms,
+    c.rag_latency_ms,
+    c.guardrails,
+    c.any_guardrail_triggered,
+    c.tools,
+    c.agent_transfers,
+    c.session_parameters,
+    c.user_utterance_normalized,
+    c.agent_response_normalized
+FROM combined AS c
+INNER JOIN session_bounds AS sb
+    ON c.session_id = sb.session_id

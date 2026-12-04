@@ -1,0 +1,156 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Optional Dialogflow CX staging view for Hybrid CES/CXAS + DFCX migrations.
+ *
+ * When `vars.enableDfcxHybrid` is `"false"` (default), returns a typed empty
+ * result set with zero BigQuery table dependencies so pure CES/CXAS deployments
+ * compile and run out of the box without any Dialogflow CX export tables.
+ */
+config {
+    type: "view",
+    description: "Optional Dialogflow CX staging view (returns typed 0 rows when enableDfcxHybrid is false).",
+    tags: ["ces-analytics"]
+}
+
+js {
+    const isHybridEnabled = String(dataform.projectConfig.vars.enableDfcxHybrid || "false").toLowerCase() === "true";
+    const dfcxTable = dataform.projectConfig.vars.dfcxExportTable || `${dataform.projectConfig.vars.rawDataset || "ces_exports"}.conversation_logs`;
+    const fullDfcxTable = dfcxTable.split(".").length === 3
+        ? dfcxTable
+        : `${dataform.projectConfig.defaultDatabase}.${dfcxTable}`;
+}
+
+${when(isHybridEnabled, `
+WITH raw_dfcx AS (
+    SELECT
+        project_id,
+        SPLIT(conversation_name, '/')[SAFE_OFFSET(3)] AS location,
+        agent_id,
+        ARRAY_REVERSE(SPLIT(conversation_name, '/'))[SAFE_OFFSET(0)] AS session_id,
+        turn_position,
+        NULLIF(TRIM(JSON_VALUE(response, '$.responseId')), '') AS response_id,
+        request_time,
+        COALESCE(insertion_time, request_time) AS insertion_time,
+        COALESCE(NULLIF(TRIM(language_code), ''), 'en-US') AS language_code,
+        request,
+        response,
+        derived_data,
+        JSON_QUERY_ARRAY(response, '$.queryResult.webhookStatuses') AS webhook_statuses,
+        JSON_QUERY_ARRAY(response, '$.queryResult.diagnosticInfo."Execution Sequence"') AS exec_seq
+    FROM \`${fullDfcxTable}\`
+    WHERE request_time >= TIMESTAMP_SUB(
+        COALESCE(
+            SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillStartTime || ""}', '') AS TIMESTAMP),
+            TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+        ),
+        INTERVAL 6 HOUR
+    )
+)
+SELECT
+    project_id,
+    COALESCE(location, 'global') AS location,
+    agent_id,
+    session_id,
+    COALESCE(
+        NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.parameters.external_call_id')), ''),
+        NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.parameters.contextId')), ''),
+        NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.parameters.callId')), ''),
+        NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.parameters.conversationId')), '')
+    ) AS external_call_id,
+    IF(
+        JSON_VALUE(request, '$.queryInput.audio') IS NOT NULL
+        OR LOWER(COALESCE(JSON_VALUE(response, '$.queryResult.parameters.channel'), '')) = 'voice',
+        'Voice',
+        'Chat'
+    ) AS channel,
+    turn_position,
+    response_id,
+    request_time,
+    insertion_time,
+    COALESCE(
+        NULLIF(TRIM(JSON_VALUE(request, '$.queryInput.text.text')), ''),
+        NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.transcript')), ''),
+        NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.text')), '')
+    ) AS user_utterance,
+    NULLIF(TRIM(JSON_VALUE(request, '$.queryInput.dtmf.digits')), '') AS optional_dtmf_digits,
+    COALESCE(
+        NULLIF(TRIM(JSON_VALUE(derived_data, '$.agentUtterances')), ''),
+        (
+            SELECT NULLIF(TRIM(STRING_AGG(JSON_VALUE(t, '$'), ' ')), '')
+            FROM UNNEST(JSON_QUERY_ARRAY(response, '$.queryResult.responseMessages')) AS rm,
+            UNNEST(JSON_QUERY_ARRAY(rm, '$.text.text')) AS t
+        )
+    ) AS agent_response,
+    NULLIF(TRIM(JSON_VALUE(request, '$.queryInput.event.event')), '') AS event,
+    language_code,
+    NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.currentFlow.displayName')), '') AS target_node,
+    NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.currentPage.displayName')), '') AS target_page,
+    NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.match.intent.displayName')), '') AS intent_name,
+    SAFE_CAST(JSON_VALUE(response, '$.queryResult.match.confidence') AS FLOAT64) AS intent_confidence_score,
+    COALESCE(NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.match.matchType')), ''), 'DFCX_TURN') AS match_type,
+    ARRAY(
+        SELECT AS STRUCT
+            ROW_NUMBER() OVER (ORDER BY w_off) AS step,
+            CAST(NULL AS STRING) AS tool_call_id,
+            COALESCE(NULLIF(TRIM(JSON_VALUE(ws, '$.displayName')), ''), CONCAT('webhook_', CAST(w_off + 1 AS STRING))) AS tool_name,
+            'WEBHOOK' AS tool_type,
+            NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.currentFlow.displayName')), '') AS agent,
+            CAST(NULL AS INT64) AS latency_ms,
+            IF(
+                SAFE_CAST(JSON_VALUE(ws, '$.code') AS INT64) IS NOT NULL
+                AND SAFE_CAST(JSON_VALUE(ws, '$.code') AS INT64) != 0,
+                'ERROR',
+                'OK'
+            ) AS status,
+            NULLIF(TRIM(JSON_VALUE(ws, '$.message')), '') AS error_message
+        FROM UNNEST(webhook_statuses) AS ws WITH OFFSET AS w_off
+    ) AS tools,
+    COALESCE(JSON_QUERY(response, '$.queryResult.parameters'), JSON_OBJECT()) AS session_parameters,
+    ${utterance_normalizer.normalizeUtterance("COALESCE(NULLIF(TRIM(JSON_VALUE(request, '$.queryInput.text.text')), ''), NULLIF(TRIM(JSON_VALUE(response, '$.queryResult.transcript')), ''))")} AS user_utterance_normalized,
+    ${utterance_normalizer.normalizeUtterance("NULLIF(TRIM(JSON_VALUE(derived_data, '$.agentUtterances')), '')")} AS agent_response_normalized
+FROM raw_dfcx
+WHERE session_id IS NOT NULL
+`, `
+SELECT
+    CAST(NULL AS STRING) AS project_id,
+    CAST(NULL AS STRING) AS location,
+    CAST(NULL AS STRING) AS agent_id,
+    CAST(NULL AS STRING) AS session_id,
+    CAST(NULL AS STRING) AS external_call_id,
+    CAST(NULL AS STRING) AS channel,
+    CAST(NULL AS INT64) AS turn_position,
+    CAST(NULL AS STRING) AS response_id,
+    CAST(NULL AS TIMESTAMP) AS request_time,
+    CAST(NULL AS TIMESTAMP) AS insertion_time,
+    CAST(NULL AS STRING) AS user_utterance,
+    CAST(NULL AS STRING) AS optional_dtmf_digits,
+    CAST(NULL AS STRING) AS agent_response,
+    CAST(NULL AS STRING) AS event,
+    CAST(NULL AS STRING) AS language_code,
+    CAST(NULL AS STRING) AS target_node,
+    CAST(NULL AS STRING) AS target_page,
+    CAST(NULL AS STRING) AS intent_name,
+    CAST(NULL AS FLOAT64) AS intent_confidence_score,
+    CAST(NULL AS STRING) AS match_type,
+    ARRAY<STRUCT<step INT64, tool_call_id STRING, tool_name STRING, tool_type STRING, agent STRING, latency_ms INT64, status STRING, error_message STRING>>[] AS tools,
+    JSON_OBJECT() AS session_parameters,
+    CAST(NULL AS STRING) AS user_utterance_normalized,
+    CAST(NULL AS STRING) AS agent_response_normalized
+FROM UNNEST([1]) AS _empty
+WHERE FALSE
+`)}

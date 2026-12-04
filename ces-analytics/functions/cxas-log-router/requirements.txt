@@ -1,0 +1,4 @@
+functions-framework>=3.8.0,<4.0.0
+google-cloud-pubsub>=2.25.0,<3.0.0
+google-cloud-firestore>=2.19.0,<3.0.0
+google-api-core>=2.20.0,<3.0.0

@@ -1,0 +1,98 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Incremental unrolled tool & webhook execution table (`conversation_tool_executions`).
+ *
+ * Prunes `conversation_transcript` strictly to turns with tool/webhook calls so
+ * Page 2 (Agent & Tool Telemetry) calculates exact P50/P95 latency, >800ms
+ * latency breaches, and failure rates in megabytes rather than scanning full
+ * transcript payloads.
+ */
+config {
+    type: "incremental",
+    name: "conversation_tool_executions",
+    uniqueKey: ["conversation_id", "session_id", "turn_position", "exec_idx", "exec_type"],
+    bigquery: {
+        partitionBy: "TIMESTAMP_TRUNC(session_start_time, HOUR)",
+        clusterBy: ["agent_platform", "project_id", "exec_type", "exec_name"],
+        updatePartitionFilter: "session_start_time >= target_partition_checkpoint",
+        partitionExpirationDays: 390,
+        requirePartitionFilter: true
+    },
+    description: "Unrolled CES tool and Dialogflow CX webhook execution telemetry (latency, errors, owning agent).",
+    tags: ["ces-analytics"]
+}
+
+pre_operations {
+    DECLARE run_start_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+    DECLARE backfill_start_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillStartTime || ""}', '') AS TIMESTAMP);
+    DECLARE insert_time_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_start_override,
+        ${when(
+            incremental(),
+            `COALESCE(
+                (SELECT TIMESTAMP_SUB(MAX(latest_insertion_time), INTERVAL 2 HOUR) FROM ${self()} WHERE session_start_time >= TIMESTAMP_SUB(run_start_ts, INTERVAL 14 DAY)),
+                TIMESTAMP_SUB(run_start_ts, INTERVAL 48 HOUR)
+            )`,
+            `TIMESTAMP_SUB(run_start_ts, INTERVAL 72 HOUR)`
+        )}
+    );
+    DECLARE target_partition_checkpoint TIMESTAMP DEFAULT TIMESTAMP_SUB(insert_time_checkpoint, INTERVAL 24 HOUR);
+}
+
+WITH tool_turns AS (
+    SELECT
+        t.conversation_id,
+        t.session_id,
+        t.position AS turn_position,
+        t.project_id,
+        t.agent_id,
+        t.channel,
+        t.session_start_time,
+        t.insertion_time,
+        COALESCE(t.target_node, t.source_node, t.agent_platform) AS default_agent,
+        t.tools
+    FROM ${ref("conversation_transcript")} AS t
+    WHERE t.session_start_time >= target_partition_checkpoint
+      AND t.insertion_time >= insert_time_checkpoint
+      AND ARRAY_LENGTH(t.tools) > 0
+      AND t.conversation_id IS NOT NULL
+)
+
+SELECT
+    tt.conversation_id,
+    tt.session_id,
+    tt.turn_position,
+    CAST(exec_idx AS INT64) AS exec_idx,
+    UPPER(COALESCE(NULLIF(TRIM(tl.tool_type), ''), 'TOOL')) AS exec_type,
+    COALESCE(NULLIF(TRIM(tl.tool_name), ''), 'unknown_tool') AS exec_name,
+    COALESCE(NULLIF(TRIM(tl.agent), ''), tt.default_agent) AS owning_agent,
+    COALESCE(m.agent_platform, 'CES') AS agent_platform,
+    COALESCE(m.conversation_type, 'CES') AS conversation_type,
+    tt.project_id,
+    tt.agent_id,
+    tt.channel,
+    COALESCE(m.session_start_time, tt.session_start_time) AS session_start_time,
+    tl.latency_ms,
+    IF(tl.status = 'ERROR' OR tl.error_message IS NOT NULL, 1, 0) AS is_failed,
+    tl.error_message AS sample_error,
+    GREATEST(tt.insertion_time, COALESCE(m.latest_insertion_time, tt.insertion_time)) AS latest_insertion_time
+FROM tool_turns AS tt
+LEFT JOIN ${ref("conversation_metadata")} AS m
+    ON tt.conversation_id = m.conversation_id
+    AND m.session_start_time >= target_partition_checkpoint,
+UNNEST(tt.tools) AS tl WITH OFFSET AS exec_idx
