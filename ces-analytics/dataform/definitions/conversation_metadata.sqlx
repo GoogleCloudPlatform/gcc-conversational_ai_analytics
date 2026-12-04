@@ -1,0 +1,313 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Authoritative conversation-grain fact table (`1 row per conversation_id`).
+ *
+ * Conversation Grain:
+ *   `conversation_id = COALESCE(external_call_id, session_id)`
+ *   Works out of the box at session grain with zero telephony setup, and
+ *   automatically groups multi-session calls whenever an external correlation ID
+ *   is present or injected by `cxas-log-router`.
+ *
+ * Generic KPI Heuristics (marked with `-- CUSTOMIZE:`):
+ *   Out-of-the-box containment, escalation, and abandonment heuristics derive
+ *   strictly from standard CES/CXAS events, sub-agent transfer targets, and
+ *   generic session parameter conventions so any customer gets meaningful KPIs
+ *   on Day 1 and can fine-tune rules cleanly in one place.
+ */
+config {
+    type: "incremental",
+    name: "conversation_metadata",
+    uniqueKey: ["conversation_id"],
+    bigquery: {
+        partitionBy: "TIMESTAMP_TRUNC(session_start_time, HOUR)",
+        clusterBy: ["agent_platform", "conversation_type", "project_id", "conversation_id"],
+        updatePartitionFilter: "session_start_time >= target_partition_checkpoint",
+        partitionExpirationDays: 390
+    },
+    description: "Unified conversation-level KPI and diagnostic fact table (1 row per conversation_id = COALESCE(external_call_id, session_id)).",
+    tags: ["ces-analytics"]
+}
+
+pre_operations {
+    DECLARE run_start_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+    DECLARE backfill_start_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillStartTime || ""}', '') AS TIMESTAMP);
+    DECLARE backfill_end_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillEndTime || ""}', '') AS TIMESTAMP);
+
+    DECLARE insert_time_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_start_override,
+        ${when(
+            incremental(),
+            `COALESCE(
+                (SELECT TIMESTAMP_SUB(MAX(latest_insertion_time), INTERVAL 2 HOUR) FROM ${self()} WHERE session_start_time >= TIMESTAMP_SUB(run_start_ts, INTERVAL 14 DAY)),
+                TIMESTAMP_SUB(run_start_ts, INTERVAL 48 HOUR)
+            )`,
+            `TIMESTAMP_SUB(run_start_ts, INTERVAL 72 HOUR)`
+        )}
+    );
+    DECLARE insert_time_end_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_end_override,
+        TIMESTAMP('9999-12-31 23:59:59 UTC')
+    );
+    DECLARE candidate_scan_start TIMESTAMP DEFAULT TIMESTAMP_SUB(insert_time_checkpoint, INTERVAL 48 HOUR);
+    DECLARE target_partition_checkpoint TIMESTAMP DEFAULT candidate_scan_start;
+
+    CREATE OR REPLACE TEMP TABLE _affected_conversations AS
+    SELECT
+        conversation_id,
+        MIN(session_start_time) AS min_session_start
+    FROM ${ref("conversation_transcript")}
+    WHERE session_start_time >= candidate_scan_start
+      AND session_start_time < insert_time_end_checkpoint
+      AND insertion_time >= insert_time_checkpoint
+      AND insertion_time < insert_time_end_checkpoint
+      AND conversation_id IS NOT NULL
+    GROUP BY conversation_id;
+
+    SET target_partition_checkpoint = COALESCE(
+        (SELECT TIMESTAMP_SUB(MIN(min_session_start), INTERVAL 1 HOUR) FROM _affected_conversations),
+        candidate_scan_start
+    );
+}
+
+WITH turns_in_scope AS (
+    SELECT
+        t.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY t.conversation_id
+            ORDER BY t.request_time ASC, t.session_id ASC, t.position ASC
+        ) AS global_turn_pos,
+        -- Heuristic flag: did this specific turn trigger a live-agent escalation / handoff?
+        -- CUSTOMIZE: Add your organization's live-agent transfer tool names, sub-agent names, or session variables here.
+        (
+            REGEXP_CONTAINS(LOWER(COALESCE(t.event, '')), r'live[_-]?agent|escalat|transfer|handoff|operator|representative')
+            OR REGEXP_CONTAINS(LOWER(COALESCE(t.target_node, '')), r'live[_-]?agent|escalat|human[_-]?agent|agent[_-]?transfer')
+            OR EXISTS (
+                SELECT 1
+                FROM UNNEST(t.agent_transfers) AS tr
+                WHERE REGEXP_CONTAINS(
+                    LOWER(COALESCE(tr.target_agent_display_name, tr.target_agent_resource, '')),
+                    r'live[_-]?agent|escalat|human|representative|queue'
+                )
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM UNNEST(t.tools) AS tl
+                WHERE REGEXP_CONTAINS(
+                    LOWER(COALESCE(tl.tool_name, '')),
+                    r'escalat|transfer_to_agent|live_agent|route_to_agent|handoff'
+                )
+            )
+            OR LOWER(COALESCE(JSON_VALUE(t.session_parameters, '$.escalated'), '')) = 'true'
+            OR LOWER(COALESCE(JSON_VALUE(t.session_parameters, '$.is_escalated'), '')) = 'true'
+            OR REGEXP_CONTAINS(
+                LOWER(COALESCE(
+                    JSON_VALUE(t.session_parameters, '$.outcome'),
+                    JSON_VALUE(t.session_parameters, '$.disposition'),
+                    ''
+                )),
+                r'escalat|transfer|live[_-]?agent'
+            )
+        ) AS turn_is_escalation,
+
+        -- Heuristic flag: did this turn indicate an early caller hangup / disconnect?
+        -- CUSTOMIZE: Adjust disconnect / abandonment event names for your telephony or chat connector.
+        REGEXP_CONTAINS(
+            LOWER(COALESCE(t.event, '')),
+            r'disconnect|hangup|hang_up|abandoned|timeout|session_expired'
+        ) AS turn_is_disconnect,
+
+        -- Heuristic flag: did this turn complete normally (graceful end / completion)?
+        (
+            REGEXP_CONTAINS(
+                LOWER(COALESCE(t.event, '')),
+                r'end[_-]?session|session[_-]?end|completed|goodbye|resolved'
+            )
+            OR LOWER(COALESCE(JSON_VALUE(t.session_parameters, '$.resolved'), '')) = 'true'
+            OR LOWER(COALESCE(JSON_VALUE(t.session_parameters, '$.self_service_completed'), '')) = 'true'
+            OR REGEXP_CONTAINS(
+                LOWER(COALESCE(
+                    JSON_VALUE(t.session_parameters, '$.outcome'),
+                    JSON_VALUE(t.session_parameters, '$.disposition'),
+                    ''
+                )),
+                r'contain|resolv|complet|success|self[_-]?service'
+            )
+        ) AS turn_is_resolved
+    FROM ${ref("conversation_transcript")} AS t
+    INNER JOIN _affected_conversations AS ac
+        ON t.conversation_id = ac.conversation_id
+    WHERE t.session_start_time >= target_partition_checkpoint
+),
+
+turn_agg AS (
+    SELECT
+        conversation_id,
+        ARRAY_AGG(session_id ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS primary_session_id,
+        ARRAY_AGG(DISTINCT session_id ORDER BY session_id) AS session_ids,
+        COUNT(DISTINCT session_id) AS session_count,
+        ARRAY_AGG(external_call_id IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS external_call_id,
+        ARRAY_AGG(project_id IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS project_id,
+        ARRAY_AGG(location IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS location,
+        ARRAY_AGG(agent_id IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS agent_id,
+        ARRAY_AGG(dfcx_agent_id IGNORE NULLS ORDER BY global_turn_pos DESC LIMIT 1)[SAFE_OFFSET(0)] AS dfcx_agent_id,
+        ARRAY_AGG(app_version_id IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS app_version_id,
+        ARRAY_AGG(deployment_id IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS deployment_id,
+        ARRAY_AGG(channel IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS channel,
+        ARRAY_AGG(language_code IGNORE NULLS ORDER BY global_turn_pos DESC LIMIT 1)[SAFE_OFFSET(0)] AS language_code,
+
+        MIN(session_start_time) AS session_start_time,
+        MAX(COALESCE(turn_end_time, request_time)) AS session_end_time,
+        MAX(insertion_time) AS latest_insertion_time,
+
+        -- Platform & Hybrid Topology Classification
+        CASE
+            WHEN LOGICAL_OR(agent_platform IN ('CES', 'CES+DFCX')) THEN 'CES'
+            ELSE 'DFCX'
+        END AS agent_platform,
+        CASE
+            WHEN LOGICAL_OR(agent_platform = 'CES+DFCX')
+              OR (LOGICAL_OR(agent_platform = 'CES') AND LOGICAL_OR(agent_platform = 'DFCX'))
+                THEN 'Hybrid'
+            WHEN LOGICAL_OR(agent_platform = 'CES')
+                THEN 'CES'
+            ELSE 'DFCX'
+        END AS conversation_type,
+
+        COUNT(*) AS number_of_turns,
+        COUNTIF(agent_platform IN ('CES', 'CES+DFCX')) AS ces_turns_count,
+        COUNTIF(agent_platform IN ('DFCX', 'CES+DFCX')) AS dfcx_turns_count,
+        COUNTIF(user_utterance IS NOT NULL AND LENGTH(TRIM(user_utterance)) > 0) AS user_turns_count,
+        COUNTIF(event = 'no-input' OR match_type = 'NO_INPUT') AS no_input_count,
+        COUNTIF(match_type = 'NO_MATCH') AS no_match_count,
+
+        -- Sub-Agent & Intent Progression
+        ARRAY_AGG(COALESCE(source_node, target_node) IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS first_sub_agent,
+        ARRAY_AGG(COALESCE(target_node, source_node) IGNORE NULLS ORDER BY global_turn_pos DESC LIMIT 1)[SAFE_OFFSET(0)] AS final_sub_agent,
+        ARRAY_AGG(DISTINCT target_node IGNORE NULLS) AS all_sub_agents,
+        ARRAY_AGG(intent_name IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS initial_intent,
+        ARRAY_AGG(intent_name IGNORE NULLS ORDER BY global_turn_pos DESC LIMIT 1)[SAFE_OFFSET(0)] AS final_intent,
+        ARRAY_AGG(event IGNORE NULLS ORDER BY global_turn_pos DESC LIMIT 1)[SAFE_OFFSET(0)] AS final_event,
+        ARRAY_AGG(user_utterance IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS opening_user_utterance,
+        ARRAY_AGG(user_utterance_normalized IGNORE NULLS ORDER BY global_turn_pos ASC LIMIT 1)[SAFE_OFFSET(0)] AS opening_user_utterance_normalized,
+
+        -- Latency, LLM Token & Tool Telemetry
+        AVG(perceived_latency_ms) AS avg_perceived_latency_ms,
+        MAX(perceived_latency_ms) AS max_perceived_latency_ms,
+        AVG(time_to_first_audio_ms) AS avg_ttfa_ms,
+        AVG(llm_latency_ms) AS avg_llm_latency_ms,
+        AVG(rag_latency_ms) AS avg_rag_latency_ms,
+        SUM(COALESCE(llm_input_tokens, 0)) AS total_llm_input_tokens,
+        SUM(COALESCE(llm_output_tokens, 0)) AS total_llm_output_tokens,
+        SUM(COALESCE(llm_thought_tokens, 0)) AS total_llm_thought_tokens,
+        SUM(COALESCE(llm_total_tokens, 0)) AS total_llm_tokens,
+        ARRAY_AGG(llm_model IGNORE NULLS ORDER BY global_turn_pos DESC LIMIT 1)[SAFE_OFFSET(0)] AS primary_llm_model,
+
+        SUM(ARRAY_LENGTH(tools)) AS total_tool_calls,
+        SUM((SELECT COUNTIF(tl.status = 'ERROR') FROM UNNEST(tools) AS tl)) AS failed_tool_calls,
+        LOGICAL_OR(any_guardrail_triggered) AS any_guardrail_triggered,
+        SUM((SELECT COUNTIF(g.triggered) FROM UNNEST(guardrails) AS g)) AS guardrail_trigger_count,
+        LOGICAL_OR(is_barge_in) AS has_barge_in,
+        LOGICAL_OR(is_dfcx_delegated) AS is_dfcx_delegated,
+
+        -- Outcome & Heuristic Flags
+        LOGICAL_OR(turn_is_escalation) AS is_escalated,
+        LOGICAL_OR(turn_is_disconnect) AS has_disconnect_event,
+        LOGICAL_OR(turn_is_resolved) AS has_resolved_marker,
+        LOGICAL_AND(turn_completed) AS all_turns_completed,
+        COUNTIF(user_utterance_normalized IS NOT NULL) - COUNT(DISTINCT user_utterance_normalized) AS repeated_utterance_count,
+
+        -- Stitched Full-Conversation Transcript (used by Sampling preview & AI Scorecards)
+        STRING_AGG(
+            CONCAT(
+                '[T', CAST(global_turn_pos AS STRING), ' | ',
+                COALESCE(target_node, source_node, agent_platform), '] ',
+                'User: ', COALESCE(NULLIF(TRIM(user_utterance), ''), IF(event IS NOT NULL, CONCAT('[Event: ', event, ']'), '—')),
+                ' | Agent: ', COALESCE(NULLIF(TRIM(agent_response), ''), '—')
+            ),
+            '\n'
+            ORDER BY global_turn_pos ASC
+        ) AS full_conversation_transcript
+    FROM turns_in_scope
+    GROUP BY conversation_id
+)
+
+SELECT
+    conversation_id,
+    primary_session_id AS session_id,
+    session_ids,
+    session_count,
+    external_call_id,
+    project_id,
+    location,
+    agent_id,
+    dfcx_agent_id,
+    app_version_id,
+    deployment_id,
+    agent_platform,
+    conversation_type,
+    channel,
+    language_code,
+    session_start_time,
+    session_end_time,
+    GREATEST(0.0, TIMESTAMP_DIFF(session_end_time, session_start_time, MILLISECOND) / 1000.0) AS handle_time_sec,
+    latest_insertion_time,
+    number_of_turns,
+    ces_turns_count,
+    dfcx_turns_count,
+    user_turns_count,
+    no_input_count,
+    no_match_count,
+    first_sub_agent,
+    final_sub_agent,
+    all_sub_agents,
+    initial_intent,
+    final_intent,
+    final_event,
+    opening_user_utterance,
+    opening_user_utterance_normalized,
+    avg_perceived_latency_ms,
+    max_perceived_latency_ms,
+    avg_ttfa_ms,
+    avg_llm_latency_ms,
+    avg_rag_latency_ms,
+    total_llm_input_tokens,
+    total_llm_output_tokens,
+    total_llm_thought_tokens,
+    total_llm_tokens,
+    primary_llm_model,
+    total_tool_calls,
+    failed_tool_calls,
+    (failed_tool_calls > 0) AS has_tool_error,
+    COALESCE(any_guardrail_triggered, FALSE) AS any_guardrail_triggered,
+    COALESCE(guardrail_trigger_count, 0) AS guardrail_trigger_count,
+    COALESCE(has_barge_in, FALSE) AS has_barge_in,
+    COALESCE(is_dfcx_delegated, FALSE) AS is_dfcx_delegated,
+    (repeated_utterance_count >= 2 OR no_match_count >= 2) AS is_looping,
+    COALESCE(is_escalated, FALSE) AS is_escalated,
+    (NOT COALESCE(is_escalated, FALSE)) AS is_contained,
+    -- CUSTOMIZE: Tune heuristic_outcome categorization to match your business containment definitions.
+    CASE
+        WHEN COALESCE(is_escalated, FALSE) THEN 'ESCALATED'
+        WHEN COALESCE(has_resolved_marker, FALSE) THEN 'CONTAINED'
+        WHEN COALESCE(has_disconnect_event, FALSE) AND user_turns_count <= 1 THEN 'ABANDONED'
+        WHEN COALESCE(has_disconnect_event, FALSE) THEN 'DISCONNECTED'
+        WHEN number_of_turns >= 2 AND NOT COALESCE(is_escalated, FALSE) THEN 'CONTAINED'
+        ELSE 'INCOMPLETE'
+    END AS heuristic_outcome,
+    full_conversation_transcript
+FROM turn_agg

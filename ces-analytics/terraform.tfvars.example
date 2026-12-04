@@ -1,0 +1,57 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# CES / CXAS Analytics Suite — Example Terraform Variables
+# Copy to terraform.tfvars (or run ./wizard/deploy.sh to generate automatically)
+# ==============================================================================
+
+# 1. Core Analytics / Datalake Project
+project_id        = "your-analytics-project-id"
+region            = "us-central1"
+bigquery_location = "US"
+
+# 2. Agent Project Topology
+# Leave empty [] for single-project deployments (agents live in var.project_id).
+# For cross-project deployments, list every GCP project hosting CES/CXAS agents:
+# agent_project_ids = ["your-ces-voice-project", "your-ces-chat-project"]
+agent_project_ids = []
+
+# 3. Optional In-Flight Log Router (cxas-log-router + Firestore)
+# false (default) = Direct Pub/Sub -> BigQuery Subscription (zero compute cost)
+# true            = Adds cxas-log-router for timestamp normalization, correlation
+#                   ID stitching across multi-session calls, and custom hooks
+enable_inflight_router = false
+correlation_id_keys    = ["contextId", "conversationId", "callId"]
+
+# 4. Optional Hybrid Dialogflow CX + CES/CXAS Support
+enable_dfcx_hybrid = false
+
+# 5. Dataform Pipeline (Git-free workspace seeding by default)
+enable_dataform_pipeline = true
+scorecards_timezone      = "UTC"
+
+# 6. Streamlit Reporting Suite
+enable_streamlit_reporting       = true
+auth_mode                        = "iap" # "iap" (HTTPS LB + Cloud IAP) or "cloud_run_iam" (zero-LB fast start)
+iap_members                      = ["user:you@example.com"]
+allowed_auth_domain              = "" # e.g., "example.com" to restrict IAP JWT emails to one domain
+app_title                        = "CES Analytics Suite"
+logo_url                         = ""
+enable_gemini_data_analytics_api = true
+
+# 7. Enterprise IAM Opt-Out (optional)
+# Keep true for standard self-service deployments; set false if your cloud org
+# provisions Service Accounts & project-level IAM centrally outside Terraform.
+enable_iam_management = true

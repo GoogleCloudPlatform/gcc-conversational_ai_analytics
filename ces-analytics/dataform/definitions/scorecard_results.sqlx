@@ -1,0 +1,256 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Incremental BQML AI Conversation Scorecard evaluation pipeline (`scorecard_results`).
+ *
+ * Evaluates active scorecards in `scorecards` against conversations in
+ * `conversation_metadata` using deterministic daily sampling via
+ * `FARM_FINGERPRINT(conversation_id)` and BigQuery ML `AI.GENERATE`.
+ */
+config {
+    type: "incremental",
+    name: "scorecard_results",
+    uniqueKey: ["scorecard_id", "version", "conversation_id"],
+    bigquery: {
+        partitionBy: "call_date",
+        clusterBy: ["scorecard_id", "version", "conversation_id"],
+        updatePartitionFilter: "call_date >= target_call_date_checkpoint",
+        partitionExpirationDays: 390
+    },
+    description: "Partitioned and clustered BQML LLM evaluation results for AI Conversation Scorecards.",
+    tags: ["scorecards"]
+}
+
+js {
+    const tz = dataform.projectConfig.vars.scorecardsTimezone || "UTC";
+    const geminiEndpoint = dataform.projectConfig.vars.geminiModelEndpoint || "gemini-4-hydrogen";
+}
+
+pre_operations {
+    DECLARE active_min_start_date DATE DEFAULT COALESCE(
+        (
+            SELECT MIN(start_date)
+            FROM ${ref("scorecards")}
+            WHERE NULLIF(TRIM(scorecard_id), '') IS NOT NULL
+              AND version IS NOT NULL
+              AND is_latest_version = TRUE
+              AND UPPER(TRIM(COALESCE(status, 'ACTIVE'))) = 'ACTIVE'
+              AND end_date >= DATE_SUB(CURRENT_DATE('${tz}'), INTERVAL 30 DAY)
+        ),
+        DATE_SUB(CURRENT_DATE('${tz}'), INTERVAL 7 DAY)
+    );
+
+    DECLARE target_call_date_checkpoint DATE DEFAULT GREATEST(
+        active_min_start_date,
+        DATE_SUB(CURRENT_DATE('${tz}'), INTERVAL 30 DAY)
+    );
+
+    DECLARE target_session_start_checkpoint TIMESTAMP DEFAULT TIMESTAMP(target_call_date_checkpoint, '${tz}');
+}
+
+WITH active_scorecards AS (
+    SELECT
+        TRIM(scorecard_id) AS scorecard_id,
+        version,
+        TRIM(title) AS title,
+        TRIM(question) AS question,
+        UPPER(TRIM(COALESCE(answer_type, 'CATEGORICAL'))) AS answer_type,
+        possible_answers,
+        COALESCE(allow_na, TRUE) AS allow_na,
+        UPPER(TRIM(COALESCE(sample_mode, 'COUNT_PER_DAY'))) AS sample_mode,
+        COALESCE(sample_value, 100.0) AS sample_value,
+        LEAST(10000, GREATEST(1, COALESCE(effective_daily_sample, CAST(sample_value AS INT64), 100))) AS effective_daily_sample,
+        start_date,
+        end_date,
+        COALESCE(NULLIF(TRIM(filter_platform), ''), 'All') AS filter_platform,
+        COALESCE(NULLIF(TRIM(filter_sub_agent), ''), 'All') AS filter_sub_agent,
+        GREATEST(1, COALESCE(min_turns, 1)) AS min_turns
+    FROM ${ref("scorecards")}
+    WHERE NULLIF(TRIM(scorecard_id), '') IS NOT NULL
+      AND version IS NOT NULL
+      AND is_latest_version = TRUE
+      AND UPPER(TRIM(COALESCE(status, 'ACTIVE'))) = 'ACTIVE'
+      AND start_date <= CURRENT_DATE('${tz}')
+      AND end_date >= target_call_date_checkpoint
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(scorecard_id) ORDER BY version DESC, updated_at DESC) = 1
+),
+
+eligible_conversations AS (
+    SELECT
+        m.conversation_id,
+        m.session_id,
+        m.session_count,
+        m.session_start_time,
+        DATE(m.session_start_time, '${tz}') AS call_date,
+        m.agent_platform,
+        m.conversation_type,
+        m.number_of_turns,
+        m.first_sub_agent,
+        m.final_sub_agent,
+        m.all_sub_agents,
+        m.heuristic_outcome,
+        m.full_conversation_transcript
+    FROM ${ref("conversation_metadata")} AS m
+    WHERE m.session_start_time >= target_session_start_checkpoint
+      AND NULLIF(TRIM(m.conversation_id), '') IS NOT NULL
+      AND m.full_conversation_transcript IS NOT NULL
+      AND LENGTH(TRIM(m.full_conversation_transcript)) > 0
+),
+
+ranked_candidates AS (
+    SELECT
+        sc.scorecard_id,
+        sc.version,
+        sc.question,
+        sc.answer_type,
+        sc.possible_answers,
+        sc.allow_na,
+        sc.sample_mode,
+        sc.sample_value,
+        sc.effective_daily_sample,
+        c.conversation_id,
+        c.session_id,
+        c.session_count,
+        c.session_start_time,
+        c.call_date,
+        c.agent_platform,
+        c.conversation_type,
+        c.number_of_turns,
+        c.final_sub_agent,
+        c.all_sub_agents,
+        c.heuristic_outcome,
+        c.full_conversation_transcript,
+        ROW_NUMBER() OVER (
+            PARTITION BY sc.scorecard_id, sc.version, c.call_date
+            ORDER BY FARM_FINGERPRINT(c.conversation_id) ASC, c.conversation_id ASC
+        ) AS sample_hash_rank,
+        COUNT(*) OVER (
+            PARTITION BY sc.scorecard_id, sc.version, c.call_date
+        ) AS daily_eligible_count
+    FROM active_scorecards AS sc
+    INNER JOIN eligible_conversations AS c
+        ON c.call_date BETWEEN sc.start_date AND sc.end_date
+        AND c.number_of_turns >= sc.min_turns
+        AND (
+            UPPER(sc.filter_platform) IN ('ALL', 'ALL CES')
+            OR UPPER(c.conversation_type) = UPPER(sc.filter_platform)
+            OR UPPER(c.agent_platform) = UPPER(sc.filter_platform)
+        )
+        AND (
+            UPPER(sc.filter_sub_agent) = 'ALL'
+            OR c.final_sub_agent = sc.filter_sub_agent
+            OR c.first_sub_agent = sc.filter_sub_agent
+            OR sc.filter_sub_agent IN UNNEST(c.all_sub_agents)
+        )
+),
+
+unscored_sample AS (
+    SELECT r.*
+    FROM ranked_candidates AS r
+    WHERE r.sample_hash_rank <= CASE
+            WHEN r.sample_mode = 'PERCENTAGE' THEN
+                LEAST(
+                    10000,
+                    GREATEST(
+                        LEAST(r.effective_daily_sample, 25),
+                        CAST(CEIL(r.daily_eligible_count * (r.sample_value / 100.0)) AS INT64)
+                    )
+                )
+            ELSE LEAST(10000, r.effective_daily_sample)
+        END
+        ${when(
+            incremental(),
+            `AND NOT EXISTS (
+                SELECT 1
+                FROM ${self()} AS existing
+                WHERE existing.call_date >= target_call_date_checkpoint
+                  AND existing.scorecard_id = r.scorecard_id
+                  AND existing.version = r.version
+                  AND existing.conversation_id = r.conversation_id
+            )`,
+            ``
+        )}
+    ORDER BY r.sample_hash_rank ASC, r.call_date DESC
+    LIMIT 2500
+),
+
+llm_evaluated AS (
+    SELECT
+        u.*,
+        AI.GENERATE(
+            prompt => CONCAT(
+                'You are an expert Conversational AI quality auditor.\n',
+                'Evaluate the following customer conversation transcript against the Scorecard Question below.\n\n',
+                '=== SCORECARD QUESTION ===\n',
+                u.question, '\n\n',
+                '=== ANSWER FORMAT RULES ===\n',
+                'Answer Type: ', u.answer_type, '\n',
+                CASE
+                    WHEN u.answer_type = 'BOOLEAN' THEN
+                        CONCAT('Set answer_value to exactly "Yes" or "No"', IF(u.allow_na, ' (or "N/A" if inapplicable)', ''), '. Set numeric_value to 1.0 for Yes, 0.0 for No, or NULL for N/A.\n')
+                    WHEN u.answer_type = 'CATEGORICAL' THEN
+                        CONCAT('Set answer_value to one of these exact options: [', ARRAY_TO_STRING(u.possible_answers, ', '), IF(u.allow_na, ', N/A', ''), '].\n')
+                    WHEN u.answer_type = 'NUMERIC' THEN
+                        CONCAT('Set numeric_value to the exact numeric count/value answering the question, and answer_value to its string representation', IF(u.allow_na, ' (or "N/A" with NULL numeric_value if inapplicable)', ''), '.\n')
+                    WHEN u.answer_type = 'SCALE_1_5' THEN
+                        CONCAT('Rate on an integer scale from 1 (worst) to 5 (best), setting numeric_value to 1..5 and answer_value to "1".."5"', IF(u.allow_na, ' (or "N/A" if inapplicable)', ''), '.\n')
+                    ELSE CONCAT('Allowed answers: [', ARRAY_TO_STRING(u.possible_answers, ', '), '].\n')
+                END,
+                'Set cited_turn to the 1-based turn integer [T#] providing the strongest evidence (or 1 if conversation-wide).\n',
+                'Set reasoning to a concise 1-sentence justification citing specific turn evidence.\n\n',
+                '=== TELEMETRY ===\n',
+                'Topology: ', u.conversation_type,
+                ' | Turns: ', CAST(u.number_of_turns AS STRING),
+                ' | Final Sub-Agent: ', COALESCE(u.final_sub_agent, 'None'),
+                ' | Outcome: ', COALESCE(u.heuristic_outcome, 'Unknown'), '\n\n',
+                '=== CONVERSATION TRANSCRIPT ===\n',
+                SUBSTR(u.full_conversation_transcript, 1, 12000)
+            ),
+            endpoint => '${geminiEndpoint}',
+            model_params => JSON '{"generationConfig": {"maxOutputTokens": 2048, "thinkingConfig": {"thinkingLevel": "MEDIUM"}}}',
+            output_schema => 'answer_value STRING, numeric_value FLOAT64, cited_turn INT64, reasoning STRING'
+        ) AS llm_out
+    FROM unscored_sample AS u
+)
+
+SELECT
+    e.scorecard_id,
+    e.version,
+    e.conversation_id,
+    e.session_id,
+    e.session_start_time,
+    e.call_date,
+    e.sample_hash_rank,
+    e.agent_platform,
+    e.final_sub_agent,
+    e.heuristic_outcome,
+    e.number_of_turns,
+    COALESCE(NULLIF(TRIM(e.llm_out.answer_value), ''), IF(e.allow_na, 'N/A', 'UNPARSEABLE')) AS answer_value,
+    e.llm_out.numeric_value AS numeric_value,
+    COALESCE(e.llm_out.cited_turn, 1) AS cited_turn,
+    NULLIF(TRIM(e.llm_out.reasoning), '') AS reasoning,
+    SAFE_CAST(JSON_VALUE(e.llm_out.full_response, '$.usage_metadata.prompt_token_count') AS INT64) AS prompt_tokens,
+    SAFE_CAST(JSON_VALUE(e.llm_out.full_response, '$.usage_metadata.candidates_token_count') AS INT64) AS output_tokens,
+    ROUND(
+        (COALESCE(SAFE_CAST(JSON_VALUE(e.llm_out.full_response, '$.usage_metadata.prompt_token_count') AS FLOAT64), 0.0) / 1000000.0) * 0.30
+        + (COALESCE(SAFE_CAST(JSON_VALUE(e.llm_out.full_response, '$.usage_metadata.candidates_token_count') AS FLOAT64), 0.0) / 1000000.0) * 2.50,
+        6
+    ) AS actual_cost_usd,
+    'SCHEDULED_DATAFORM' AS execution_mode,
+    CURRENT_TIMESTAMP() AS scored_at
+FROM llm_evaluated AS e
+WHERE e.llm_out.full_response IS NOT NULL

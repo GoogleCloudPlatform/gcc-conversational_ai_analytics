@@ -1,0 +1,140 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Incremental sub-agent / flow transition table (`conversation_node_transitions`).
+ *
+ * Captures every cross-node transition (CES sub-agent handoffs and optional
+ * CES <-> Dialogflow CX transitions) per conversation to power fast Sankey and
+ * handoff matrices on Page 2 (Agent & Tool Telemetry).
+ */
+config {
+    type: "incremental",
+    name: "conversation_node_transitions",
+    uniqueKey: ["conversation_id", "source_node", "target_node"],
+    bigquery: {
+        partitionBy: "TIMESTAMP_TRUNC(session_start_time, HOUR)",
+        clusterBy: ["agent_platform", "conversation_type", "project_id", "source_node"],
+        updatePartitionFilter: "session_start_time >= target_partition_checkpoint",
+        partitionExpirationDays: 390,
+        requirePartitionFilter: true
+    },
+    description: "Incremental cross-sub-agent and flow transition edges per conversation.",
+    tags: ["ces-analytics"]
+}
+
+pre_operations {
+    DECLARE run_start_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+    DECLARE backfill_start_override TIMESTAMP DEFAULT SAFE_CAST(NULLIF('${dataform.projectConfig.vars.backfillStartTime || ""}', '') AS TIMESTAMP);
+    DECLARE insert_time_checkpoint TIMESTAMP DEFAULT COALESCE(
+        backfill_start_override,
+        ${when(
+            incremental(),
+            `COALESCE(
+                (SELECT TIMESTAMP_SUB(MAX(latest_insertion_time), INTERVAL 2 HOUR) FROM ${self()} WHERE session_start_time >= TIMESTAMP_SUB(run_start_ts, INTERVAL 14 DAY)),
+                TIMESTAMP_SUB(run_start_ts, INTERVAL 48 HOUR)
+            )`,
+            `TIMESTAMP_SUB(run_start_ts, INTERVAL 72 HOUR)`
+        )}
+    );
+    DECLARE target_partition_checkpoint TIMESTAMP DEFAULT TIMESTAMP_SUB(insert_time_checkpoint, INTERVAL 24 HOUR);
+}
+
+WITH affected AS (
+    SELECT DISTINCT conversation_id
+    FROM ${ref("conversation_transcript")}
+    WHERE session_start_time >= target_partition_checkpoint
+      AND insertion_time >= insert_time_checkpoint
+      AND conversation_id IS NOT NULL
+),
+
+ordered_turns AS (
+    SELECT
+        t.conversation_id,
+        t.session_start_time,
+        t.project_id,
+        t.agent_id,
+        t.channel,
+        t.insertion_time,
+        t.agent_platform,
+        COALESCE(t.source_node, t.target_node, t.agent_platform) AS start_node,
+        COALESCE(t.target_node, t.source_node, t.agent_platform) AS end_node,
+        t.agent_transfers,
+        LAG(COALESCE(t.target_node, t.source_node, t.agent_platform)) OVER (
+            PARTITION BY t.conversation_id
+            ORDER BY t.request_time ASC, t.session_id ASC, t.position ASC
+        ) AS prev_end_node
+    FROM ${ref("conversation_transcript")} AS t
+    INNER JOIN affected AS a
+        ON t.conversation_id = a.conversation_id
+    WHERE t.session_start_time >= target_partition_checkpoint
+),
+
+edges AS (
+    -- Explicit in-turn agentTransfer chunks
+    SELECT
+        ot.conversation_id,
+        COALESCE(tr.source_agent, ot.start_node) AS source_node,
+        COALESCE(tr.target_agent_display_name, tr.target_agent_resource, ot.end_node) AS target_node,
+        ot.insertion_time
+    FROM ordered_turns AS ot,
+    UNNEST(ot.agent_transfers) AS tr
+    WHERE COALESCE(tr.source_agent, ot.start_node) IS NOT NULL
+      AND COALESCE(tr.target_agent_display_name, tr.target_agent_resource, ot.end_node) IS NOT NULL
+      AND COALESCE(tr.source_agent, ot.start_node) != COALESCE(tr.target_agent_display_name, tr.target_agent_resource, ot.end_node)
+
+    UNION ALL
+
+    -- Cross-turn node changes (including CES -> DFCX handoffs)
+    SELECT
+        ot.conversation_id,
+        ot.prev_end_node AS source_node,
+        ot.end_node AS target_node,
+        ot.insertion_time
+    FROM ordered_turns AS ot
+    WHERE ot.prev_end_node IS NOT NULL
+      AND ot.end_node IS NOT NULL
+      AND ot.prev_end_node != ot.end_node
+),
+
+edge_agg AS (
+    SELECT
+        e.conversation_id,
+        e.source_node,
+        e.target_node,
+        COUNT(*) AS transition_count,
+        MAX(e.insertion_time) AS latest_insertion_time
+    FROM edges AS e
+    GROUP BY e.conversation_id, e.source_node, e.target_node
+)
+
+SELECT
+    ea.conversation_id,
+    ea.source_node,
+    ea.target_node,
+    ea.transition_count,
+    m.agent_platform,
+    m.conversation_type,
+    m.project_id,
+    m.agent_id,
+    m.channel,
+    m.session_start_time,
+    m.heuristic_outcome,
+    GREATEST(ea.latest_insertion_time, m.latest_insertion_time) AS latest_insertion_time
+FROM edge_agg AS ea
+INNER JOIN ${ref("conversation_metadata")} AS m
+    ON ea.conversation_id = m.conversation_id
+WHERE m.session_start_time >= target_partition_checkpoint

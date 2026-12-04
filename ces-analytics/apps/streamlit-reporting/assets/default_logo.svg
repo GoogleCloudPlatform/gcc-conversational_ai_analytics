@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="CES Analytics Suite">
+  <defs>
+    <linearGradient id="cesBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#1A73E8"/>
+    </linearGradient>
+    <linearGradient id="cesTeal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34A853"/>
+      <stop offset="100%" stop-color="#0F9D58"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#cesBlue)"/>
+  <path d="M18 24 C18 19.5 21.5 16 26 16 L38 16 C42.5 16 46 19.5 46 24 L46 34 C46 38.5 42.5 42 38 42 L29 42 L21 48 L21 42 C19.2 40.8 18 37.8 18 34 Z" fill="#FFFFFF" fill-opacity="0.95"/>
+  <rect x="24" y="29" width="4" height="8" rx="1.5" fill="#1A73E8"/>
+  <rect x="30" y="24" width="4" height="13" rx="1.5" fill="url(#cesTeal)"/>
+  <rect x="36" y="21" width="4" height="16" rx="1.5" fill="#1A73E8"/>
+</svg>

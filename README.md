@@ -11,8 +11,9 @@ This repository contains a collection of Terraform modules and utility scripts d
 
 The repository is organized into the following directories:
 
-- `/modules`: Contains reusable Terraform modules for provisioning various components of the analytics solution.
-- `/environments`: Contains environment-specific configurations and variable definitions for deploying the Terraform modules.
+- `/ces-analytics`: **Customer Engagement Suite (CES / CXAS) Analytics Suite** — turnkey composable Terraform modules + 1-click Cloud Shell wizard for CES/CXAS log ingestion, optional `cxas-log-router`, Git-free Dataform pipelines (with optional Dialogflow CX Hybrid support), and a 6-page white-label Streamlit reporting suite (including AI Scorecards and Chat with Data). See [`ces-analytics/README.md`](ces-analytics/README.md).
+- `/infra-as-code/modules`: Contains reusable Terraform modules for provisioning legacy Dialogflow CX & CCAI Insights analytics components.
+- `/infra-as-code/environments`: Contains environment-specific configurations and variable definitions for deploying the Terraform modules.
 - `/utils`: Contains utility scripts for various tasks, such as fixing audio encoding and evaluating topic models.
 - `/looker`: Contains Looker blocks for visualizing the data.
 
